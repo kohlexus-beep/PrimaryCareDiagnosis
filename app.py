@@ -10,6 +10,8 @@ from google.genai import errors, types
 
 LIBRARY = "eye-textbooks"
 MAX_BOOK_MB = 100
+# Used in turn when the main model is busy or over its free limit
+BACKUP_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
 MAX_UPLOAD_MB = 15
 MIME = {"pdf": "application/pdf", "png": "image/png", "jpg": "image/jpeg",
         "jpeg": "image/jpeg", "txt": "text/plain"}
@@ -104,6 +106,27 @@ def add_book(library, book):
         st.success(f"Added {book.name}")
 
 
+def ask(parts, library):
+    """Try the main model, then the backups. A busy model gets one retry first."""
+    config = types.GenerateContentConfig(
+        system_instruction=RULES,
+        tools=[types.Tool(file_search=types.FileSearch(file_search_store_names=[library]))])
+    last_error = None
+    for model in dict.fromkeys([MODEL, *BACKUP_MODELS]):
+        for attempt in (1, 2):
+            try:
+                return client.models.generate_content(
+                    model=model, contents=parts, config=config), model
+            except errors.APIError as err:
+                last_error = err
+                if err.code not in (404, 429, 500, 503, 504):
+                    raise
+                if attempt == 2 or err.code in (404, 429):
+                    break
+                time.sleep(4)
+    raise last_error
+
+
 # Owner area: manage the textbook library
 with st.sidebar:
     st.header("Owner only")
@@ -161,15 +184,12 @@ if go:
 
     with st.spinner("Checking the textbooks..."):
         try:
-            response = client.models.generate_content(
-                model=MODEL, contents=parts,
-                config=types.GenerateContentConfig(
-                    system_instruction=RULES,
-                    tools=[types.Tool(file_search=types.FileSearch(
-                        file_search_store_names=[library]))]))
+            response, used_model = ask(parts, library)
         except errors.APIError as err:
             if err.code == 429:
                 st.error("The free limit is used up for now. Wait a while and try again.")
+            elif err.code in (500, 503, 504):
+                st.error("Google's AI is very busy right now. Wait a few minutes and try again.")
             else:
                 st.error(f"The AI service returned error {err.code}. Please try again.")
             st.stop()
@@ -188,6 +208,7 @@ if go:
     if not sources:
         st.warning("No textbook passage was retrieved, so do not treat this as textbook-based.")
     st.markdown(response.text)
+    st.caption(f"Answered by {used_model}")
     if sources:
         st.subheader("Textbook passages used")
         for title, page in sorted(sources):
